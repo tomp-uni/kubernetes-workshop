@@ -1,0 +1,180 @@
+name: Campus Feedback CI/CD
+
+on:
+  push:
+    branches: [ main ]
+  pull_request:
+    branches: [ main ]
+
+env:
+  NS: team-03
+
+jobs:
+  # Criterion 1: A failing unit test stops the pipeline
+  test:
+    runs-on: ubuntu-latest
+    steps:
+      - name: Checkout repository
+        uses: actions/checkout@v4
+
+      - name: Set up Python 3.13
+        uses: actions/setup-python@v5
+        with:
+          python-version: "3.13"
+
+      - name: Install dependencies
+        run: |
+          python -m pip install --upgrade pip
+          pip install -r app/requirements-dev.txt
+
+      - name: Run unit tests
+        run: python -m pytest app
+
+  # Criterion 2: Build, tag with commit, push to ghcr.io, and export digest
+  build:
+    needs: test
+    runs-on: ubuntu-latest
+    permissions:
+      contents: read
+      packages: write
+    outputs:
+      digest: ${{ steps.build_push.outputs.digest }}
+      image_repo: ${{ steps.prep.outputs.image_repo }}
+    steps:
+      - name: Checkout repository
+        uses: actions/checkout@v4
+
+      - name: Prepare lowercase image name
+        id: prep
+        run: |
+          OWNER_LOWER=$(echo "${{ github.repository_owner }}" | tr '[:upper:]' '[:lower:]')
+          echo "image_repo=ghcr.io/${OWNER_LOWER}/campus-feedback" >> "$GITHUB_OUTPUT"
+
+      - name: Log in to GitHub Container Registry
+        uses: docker/login-action@v3
+        with:
+          registry: ghcr.io
+          username: ${{ github.actor }}
+          password: ${{ secrets.GITHUB_TOKEN }}
+
+      - name: Build and push Docker image
+        id: build_push
+        uses: docker/build-push-action@v5
+        with:
+          context: ./app
+          push: true
+          tags: ${{ steps.prep.outputs.image_repo }}:${{ github.sha }}
+          build-args: |
+            APP_VERSION=${{ github.sha }}
+
+  # Criteria 3, 4 & 5: Deploy to kind, wait for rollout, smoke test, and verify digest
+  deploy:
+    needs: build
+    runs-on: ubuntu-latest
+    steps:
+      - name: Checkout repository
+        uses: actions/checkout@v4
+
+      - name: Create kind cluster
+        uses: helm/kind-action@v1
+
+      - name: Create namespace and imagePullSecret
+        run: |
+          kubectl create namespace "$NS"
+          kubectl -n "$NS" create secret docker-registry ghcr-secret \
+            --docker-server=ghcr.io \
+            --docker-username="${{ github.actor }}" \
+            --docker-password="${{ secrets.GITHUB_TOKEN }}"
+
+      - name: Deploy PostgreSQL database
+        run: ./scripts/deploy-db.sh "$NS"
+
+      - name: Deploy API by digest and wait for rollout
+        env:
+          IMAGE_WITH_DIGEST: ${{ needs.build.outputs.image_repo }}@${{ needs.build.outputs.digest }}
+        run: |
+          kubectl -n "$NS" apply -f k8s/lab4/configmap.yaml
+          kubectl -n "$NS" apply -f k8s/lab4/api.yaml
+
+          # Attach imagePullSecret so the private GHCR image can be pulled
+          kubectl -n "$NS" patch deployment api \
+            -p '{"spec":{"template":{"spec":{"imagePullSecrets":[{"name":"ghcr-secret"}]}}}}'
+
+          # Pin the deployment image to the exact registry digest
+          kubectl -n "$NS" set image deployment/api api="$IMAGE_WITH_DIGEST"
+
+          # Criterion 3: Fail pipeline if rollout does not complete
+          kubectl -n "$NS" rollout status deployment/api --timeout=180s
+
+      - name: Run HTTP smoke test through Service
+        env:
+          EXPECTED_SHA: ${{ github.sha }}
+        run: |
+          # Criterion 4: Verify HTTP status, reported version, and DB write/read round-trip
+          kubectl -n "$NS" exec deploy/api -- python -c '
+          import os, json, urllib.request
+
+          base = "http://api"
+          expected_version = os.environ["EXPECTED_SHA"]
+
+          # 1. Check /api/info version
+          with urllib.request.urlopen(f"{base}/api/info") as resp:
+              assert resp.status == 200, f"Unexpected status: {resp.status}"
+              info = json.loads(resp.read().decode())
+              assert info.get("version") == expected_version, f"Version mismatch: {info}"
+
+          # 2. Store a feedback record via HTTP POST
+          payload = json.dumps({"text": "ci-smoke-test"}).encode()
+          req = urllib.request.Request(
+              f"{base}/api/feedback",
+              data=payload,
+              headers={"Content-Type": "application/json"},
+              method="POST"
+          )
+          with urllib.request.urlopen(req) as resp:
+              assert resp.status in (200, 201), f"Create failed: {resp.status}"
+              created = json.loads(resp.read().decode())
+              created_id = created.get("id")
+              assert created_id is not None, f"No ID returned: {created}"
+
+          # 3. Read back via HTTP GET and verify ID and text in body["records"]
+          with urllib.request.urlopen(f"{base}/api/feedback") as resp:
+              assert resp.status == 200, f"List failed: {resp.status}"
+              body = json.loads(resp.read().decode())
+              records = body.get("records", [])
+              assert any(r.get("id") == created_id and r.get("text") == "ci-smoke-test" for r in records), \
+                  f"Record {created_id} not found in {records}"
+
+          print("Smoke test passed successfully!")
+          '
+
+      - name: Verify image digest traceability and write summary
+        env:
+          IMAGE_REPO: ${{ needs.build.outputs.image_repo }}
+          EXPECTED_DIGEST: ${{ needs.build.outputs.digest }}
+        run: |
+          # Criterion 5: Compare built digest against actual running container imageID(s)
+          POD_IMAGE_IDS=$(kubectl -n "$NS" get pods -l app=api -o jsonpath='{.items[*].status.containerStatuses[0].imageID}')
+
+          if [ -z "$POD_IMAGE_IDS" ]; then
+            echo "Error: No running API pods found."
+            exit 1
+          fi
+
+          for IMAGE_ID in $POD_IMAGE_IDS; do
+            ACTUAL_DIGEST="${IMAGE_ID##*@}"
+            if [ "$ACTUAL_DIGEST" != "$EXPECTED_DIGEST" ]; then
+              echo "Digest mismatch! Expected: $EXPECTED_DIGEST, Found: $ACTUAL_DIGEST ($IMAGE_ID)"
+              exit 1
+            fi
+          done
+
+          # Write traceability chain to GitHub Actions Step Summary
+          {
+            echo "### Deployment Traceability"
+            echo "- **Commit SHA:** \`${GITHUB_SHA}\`"
+            echo "- **Tagged Image:** \`${IMAGE_REPO}:${GITHUB_SHA}\`"
+            echo "- **Built Digest:** \`${EXPECTED_DIGEST}\`"
+            echo "- **Pinned Deployment Image:** \`${IMAGE_REPO}@${EXPECTED_DIGEST}\`"
+            echo "- **Running Pod imageID(s):** \`${POD_IMAGE_IDS}\`"
+          } >> "$GITHUB_STEP_SUMMARY"

@@ -71,6 +71,9 @@ jobs:
   deploy:
     needs: build
     runs-on: ubuntu-latest
+    permissions:
+      contents: read
+      packages: read
     steps:
       - name: Checkout repository
         uses: actions/checkout@v4
@@ -94,14 +97,11 @@ jobs:
           IMAGE_WITH_DIGEST: ${{ needs.build.outputs.image_repo }}@${{ needs.build.outputs.digest }}
         run: |
           kubectl -n "$NS" apply -f k8s/lab4/configmap.yaml
-          kubectl -n "$NS" apply -f k8s/lab4/api.yaml
 
-          # Attach imagePullSecret so the private GHCR image can be pulled
-          kubectl -n "$NS" patch deployment api \
-            -p '{"spec":{"template":{"spec":{"imagePullSecrets":[{"name":"ghcr-secret"}]}}}}'
-
-          # Pin the deployment image to the exact registry digest
-          kubectl -n "$NS" set image deployment/api api="$IMAGE_WITH_DIGEST"
+          # Put our digest-pinned image and the pull secret into the manifest before applying it
+          sed -e "s|image: .*campus-feedback:v2|image: ${IMAGE_WITH_DIGEST}|" \
+              -e 's|^      containers:|      imagePullSecrets:\n        - name: ghcr-secret\n      containers:|' \
+              k8s/lab4/api.yaml | kubectl -n "$NS" apply -f -
 
           # Criterion 3: Fail pipeline if rollout does not complete
           kubectl -n "$NS" rollout status deployment/api --timeout=180s
@@ -111,7 +111,7 @@ jobs:
           EXPECTED_SHA: ${{ github.sha }}
         run: |
           # Criterion 4: Verify HTTP status, reported version, and DB write/read round-trip
-          kubectl -n "$NS" exec deploy/api -- python -c '
+          kubectl -n "$NS" exec deploy/api -- env EXPECTED_SHA="$EXPECTED_SHA" python -c '
           import os, json, urllib.request
 
           base = "http://api"

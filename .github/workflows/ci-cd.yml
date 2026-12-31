@@ -145,6 +145,8 @@ jobs:
               assert any(r.get("id") == created_id and r.get("text") == "ci-smoke-test" for r in records), \
                   f"Record {created_id} not found in {records}"
 
+          print("Version reported:", info["version"])
+          print("Record read back: id", created_id, "text ci-smoke-test")
           print("Smoke test passed successfully!")
           '
 
